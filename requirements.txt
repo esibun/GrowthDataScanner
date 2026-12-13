@@ -1,0 +1,13 @@
+beautifulsoup4
+customtkinter
+keyboard
+numpy
+opencv-python
+Pillow
+playwright
+PyAutoGUI
+PyDirectInput
+PyGetWindow
+PyInstaller
+pytesseract
+requests
