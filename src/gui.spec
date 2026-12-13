@@ -9,7 +9,7 @@ a = Analysis(
     binaries=[],
     datas=[
         # Bundle the entire Tesseract-OCR folder
-        (str(src / 'Tesseract-OCR'), 'Tesseract-OCR'),
+        #(str(src / 'Tesseract-OCR'), 'Tesseract-OCR'),
         # Bundle the assets (category icon templates)
         (str(src / 'assets'), 'assets'),
         # Companion Python source files imported by gui.py / relic_processor.py

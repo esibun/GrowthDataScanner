@@ -6,8 +6,6 @@ import ocr_total_artifacts_tesseract
 import dataclasses
 import time
 import sys
-import pydirectinput
-import pygetwindow as gw
 import cv2
 import numpy as np
 from pathlib import Path
@@ -19,6 +17,83 @@ import json
 import threading
 import queue
 import keyboard
+import os
+import subprocess
+from types import SimpleNamespace
+
+YDOTOOL_SOCKET_FALLBACK = "/run/ydotoold/socket"
+
+BUTTON_CODES = {"left": "0xC0", "right": "0xC1", "middle": "0xC2"}
+
+
+def _hyprctl(*args):
+    """Run hyprctl and parse its JSON output."""
+    proc = subprocess.run(("hyprctl", *args, "-j"), capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"hyprctl {args} failed: {proc.stderr.strip()}")
+    return json.loads(proc.stdout)
+
+
+def _ydotool(*args):
+    """Run a ydotool subcommand, ensuring the daemon socket is reachable."""
+    env = dict(os.environ)
+    env.setdefault("YDOTOOL_SOCKET", YDOTOOL_SOCKET_FALLBACK)
+    return subprocess.run(
+        ("ydotool",) + args,
+        check=True, capture_output=True, text=True, env=env,
+    )
+
+
+def _cursor_pos():
+    """Current pointer position as (x, y) in Hyprland's global coordinate space.
+
+    `hyprctl cursorpos` prints "x, y".
+    """
+    out = subprocess.run(
+        ("hyprctl", "cursorpos"),
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    x_str, y_str = (part.strip() for part in out.split(","))
+    return int(x_str), int(y_str)
+
+
+def click(x, y, button="left", settle=0.05):
+    """Click at absolute screen coordinates via ydotool.
+
+    Drop-in replacement for pydirectinput.click(abs_x, abs_y).
+
+    Deliberately avoids `ydotool mousemove --absolute`: per ydotool's own
+    source, that flag works by emitting a huge negative relative move to slam
+    the cursor into the top-left corner, then moving by (x, y) relatively --
+    which only lands correctly if pointer acceleration is exactly 1:1.
+    Instead we ask Hyprland where the cursor actually is and emit the delta,
+    which is self-correcting and independent of the device's accel settings.
+    """
+    try:
+        cur_x, cur_y = _cursor_pos()
+    except (subprocess.CalledProcessError, ValueError, FileNotFoundError) as e:
+        print(f"Warning: could not read cursor position ({e}); using absolute fallback.")
+        cur_x = cur_y = None
+
+    try:
+        if cur_x is None:
+            # Fallback: requires 1:1 pointer acceleration (libinput default).
+            _ydotool("mousemove", "--absolute", "-x", str(int(x)), "-y", str(int(y)))
+        else:
+            dx, dy = int(x) - cur_x, int(y) - cur_y
+            if dx or dy:
+                _ydotool("mousemove", "-x", str(dx), "-y", str(dy))
+
+        # Give the compositor a frame to register the move; some games sample
+        # input per-frame and can miss a move+click issued in the same tick.
+        if settle > 0:
+            time.sleep(settle)
+
+        _ydotool("click", BUTTON_CODES.get(button, "0xC0"))
+        return True
+    except subprocess.CalledProcessError as e:
+        print(f"Error: ydotool click failed: {e.stderr.strip()}")
+        return False
 
 
 def get_runtime_base_dir():
@@ -230,37 +305,43 @@ def drag_point_to_point(window, size, from_pt, to_pt, duration=1.5, hold_after=0
     time.sleep(0.01)
 
 def find_gfl_window():
-    """Find the GFL2 window"""
+    """Find the GFL2 window. Hyprland replacement for the pygetwindow version."""
+    keywords = ("EXILIUM", "GFL2", "GFL")  # searched in priority order
     try:
-        # Look for GFL2 windows
-        windows = gw.getWindowsWithTitle('EXILIUM')
-        if not windows:
-            windows = gw.getWindowsWithTitle('GFL2')
-        if not windows:
-            windows = gw.getWindowsWithTitle('GFL')
-        
-        if windows:
-            window = windows[0]  # Get the first window
-            print(f"Found GFL window: {window.title}")
-            print(f"Window position: {window.left}, {window.top}")
-            print(f"Window size: {window.width} x {window.height}")
-            return window
-        else:
-            print("No GFL window found")
-            return None
+        clients = _hyprctl("clients")
+        active_ws_id = _hyprctl("activeworkspace")["id"]
+
+        for keyword in keywords:
+            for c in clients:
+                title = c.get("title") or ""
+                if keyword not in title.upper():
+                    continue
+
+                x, y = c["at"]
+                w, h = c["size"]
+                print(f"Found GFL window: {title}")
+                print(f"Window position: {x}, {y}")
+                print(f"Window size: {w} x {h}")
+                return SimpleNamespace(**{
+                    "title": title, "left": x, "top": y,
+                    "width": w, "height": h,
+                    "class": c.get("class", ""),
+                })
+
+        print("No GFL window found")
+        return None
     except Exception as e:
         print(f"Error finding window: {e}")
         return None
 
 def take_window_screenshot(window):
-    """Take screenshot of a specific window"""
+    """Take screenshot of a specific window (grim-backed)."""
     try:
-        # Use pyautogui to capture window area
-        screenshot = pyautogui.screenshot(
-            region=(window.left, window.top, window.width, window.height)
-        )
-        return screenshot
+        # window is the same duck-typed object capture_screen expects:
+        # .left/.top/.width/.height in compositor-global coordinates
+        return capture_screen(window=window)
     except Exception as e:
+        print(f"take_window_screenshot failed: {e!r}")  # never swallow silently again
         return None
 
 def find_image_in_window(window, image_path, confidence=0.6, nms_radius=50):
@@ -416,17 +497,19 @@ def run_manual_scanner(config, log_callback=None, progress_callback=None, comple
 
     if log_callback: log_callback(f"Manual Mode: Waiting {start_delay}s before scanning starts. Switch to game window now. Press F8 to conclude scan.")
 
-    # Register global F8 hotkey to cancel
-    if cancel_event:
-        keyboard.add_hotkey('f8', cancel_event.set, suppress=False)
+    # Global hotkeys aren't well supported in Wayland; instead just commenting this code out
 
-    capture_event = threading.Event()
-    try:
-        keyboard.add_hotkey(hotkey, capture_event.set, suppress=False)
-    except Exception as e:
-        if log_callback: log_callback(f"Failed to bind hotkey '{hotkey}': {e}. Defaulting to 'q'")
-        hotkey = 'q'
-        keyboard.add_hotkey(hotkey, capture_event.set, suppress=False)
+    # Register global F8 hotkey to cancel
+    #if cancel_event:
+    #    keyboard.add_hotkey('f8', cancel_event.set, suppress=False)
+
+    #capture_event = threading.Event()
+    #try:
+    #    keyboard.add_hotkey(hotkey, capture_event.set, suppress=False)
+    #except Exception as e:
+    #    if log_callback: log_callback(f"Failed to bind hotkey '{hotkey}': {e}. Defaulting to 'q'")
+    #    hotkey = 'q'
+    #    keyboard.add_hotkey(hotkey, capture_event.set, suppress=False)
 
     time.sleep(start_delay)
 
@@ -472,11 +555,11 @@ def run_manual_scanner(config, log_callback=None, progress_callback=None, comple
     ocr_thread.join()
 
     # Clean up the hotkeys
-    try:
-        keyboard.remove_hotkey('f8')
-        keyboard.remove_hotkey(hotkey)
-    except Exception:
-        pass
+    #try:
+    #    keyboard.remove_hotkey('f8')
+    #    keyboard.remove_hotkey(hotkey)
+    #except Exception:
+    #    pass
 
 
 def run_scanner(config, log_callback=None, progress_callback=None, completion_callback=None, cancel_event=None):
@@ -513,8 +596,8 @@ def run_scanner(config, log_callback=None, progress_callback=None, completion_ca
     if log_callback: log_callback(f"Waiting {start_delay}s before scan. Switch to game window now. Press F8 at any time to cancel.")
 
     # Register global F8 hotkey to cancel (works even when game window is focused)
-    if cancel_event:
-        keyboard.add_hotkey('f8', cancel_event.set, suppress=False)
+    #if cancel_event:
+    #    keyboard.add_hotkey('f8', cancel_event.set, suppress=False)
 
     time.sleep(start_delay)
 
@@ -641,7 +724,7 @@ def run_scanner(config, log_callback=None, progress_callback=None, completion_ca
             # 1. Move and Click
             abs_x = gfl_window.left + cx
             abs_y = gfl_window.top + cy
-            pydirectinput.click(abs_x, abs_y)
+            click(abs_x, abs_y)
                 
             # 2. Wait for UI to update side panel
             time.sleep(process_delay) 
@@ -684,10 +767,10 @@ def run_scanner(config, log_callback=None, progress_callback=None, completion_ca
     ocr_thread.join()
 
     # Clean up the global F8 hotkey
-    try:
-        keyboard.remove_hotkey('f8')
-    except Exception:
-        pass
+    #try:
+    #    keyboard.remove_hotkey('f8')
+    #except Exception:
+    #    pass
 
 if __name__ == "__main__":
     import argparse

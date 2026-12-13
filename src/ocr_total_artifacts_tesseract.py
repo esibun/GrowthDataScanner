@@ -3,6 +3,8 @@ import os
 import sys
 import time
 import argparse
+import subprocess
+import tempfile
 from pathlib import Path
 from ocr_to_json import parse_relic_data
 try:
@@ -11,22 +13,12 @@ try:
     import numpy as np
     import cv2
     import pytesseract  # Swapped from easyocr
-    import pygetwindow as gw
 except Exception as e:
     print(f"Missing dependency: {e}")
     print("Install with: pip install pytesseract pyautogui pillow opencv-python numpy pygetwindow")
     sys.exit(1)
 
-# --- WINDOWS CONFIGURATION ---
-# Resolve Tesseract path: works both when bundled by PyInstaller and when run from source
-if getattr(sys, 'frozen', False):
-    # Running as a PyInstaller bundle — Tesseract-OCR is next to the exe in _MEIPASS
-    _base = Path(sys._MEIPASS)
-else:
-    # Running from source — Tesseract-OCR is a sibling of this script
-    _base = Path(__file__).parent
-pytesseract.pytesseract.tesseract_cmd = str(_base / 'Tesseract-OCR' / 'tesseract.exe')
-os.environ.setdefault('TESSDATA_PREFIX', str(_base / 'Tesseract-OCR' / 'tessdata'))
+# Code to configure Tesseract is removed here; it is expected you have this installed on the system
 
 def preprocess_for_ocr(pil_img):
     """
@@ -50,54 +42,108 @@ def preprocess_for_ocr(pil_img):
     return inverted
 
 
-def find_gfl_window():
-    for w in gw.getAllWindows():
-        title = (w.title or "").upper()
-        if any(k in title for k in ("EXILIUM", "GFL2", "GFL")):
-            return w
-    return None
+def _hyprctl(*args):
+    """Run hyprctl and parse its JSON output."""
+    proc = subprocess.run(("hyprctl", *args, "-j"), capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"hyprctl {args} failed: {proc.stderr.strip()}")
+    return json.loads(proc.stdout)
 
+
+def find_gfl_window():
+    keywords = ("EXILIUM", "GFL2", "GFL")
+    try:
+        clients = _hyprctl("clients")
+        active_ws_id = _hyprctl("activeworkspace")["id"]
+    except (FileNotFoundError, RuntimeError, json.JSONDecodeError):
+        # Not on Hyprland, or hyprctl unavailable — nothing to match against
+        return None
+
+    for c in clients:
+        title = (c.get("title") or "").upper()
+        if not any(k in title for k in keywords):
+            continue
+
+        # hyprctl reports workspace as an object on current versions,
+        # a bare int on some older ones — handle both.
+        ws = c.get("workspace")
+        ws_id = ws.get("id") if isinstance(ws, dict) else ws
+
+        # Only return windows that are actually visible on the active
+        # workspace; grim can't capture what isn't being composited.
+        if c.get("hidden") or (ws_id is not None and ws_id != active_ws_id):
+            continue
+
+        x, y = c["at"]
+        w, h = c["size"]
+        return SimpleNamespace(title=c.get("title"), left=x, top=y,
+                               width=w, height=h)
+    return None
 
 def capture_screen(delay: float = 0.0, crop_box=None, save_path: Path = None, window=None, x_start_offset=None):
     if delay > 0:
         time.sleep(delay)
 
+    def _grab_with_grim(geometry: str = None) -> Image.Image:
+        """Run `grim` and return the captured region as a PIL Image.
+
+        grim expects geometry in the form "X,Y WxH" using compositor-global
+        coordinates. Captures to a temp PNG, which is read back and deleted.
+        """
+        fd, tmp_path = tempfile.mkstemp(suffix=".png")
+        os.close(fd)
+        cmd = ["grim"]
+        if geometry:
+            cmd.extend(["-g", geometry])
+        cmd.append(tmp_path)
+        try:
+            try:
+                subprocess.run(cmd, check=True, capture_output=True, text=True)
+            except subprocess.CalledProcessError as e:
+                #grim refuses geometries that don't intersect an output;
+                #fall back to a full-screen grab rather than crashing the bot.
+                print(f"Warning: grim failed ({e.stderr.strip().strip(chr(10))}). Falling back to full-screen capture.")
+                subprocess.run(["grim", tmp_path], check=True)
+            img = Image.open(tmp_path)
+            img.load()  # force-read pixel data before the temp file is deleted
+            return img
+        finally:
+            if os.path.exists(tmp_path):
+                pass
+                os.unlink(tmp_path)
+
     win = window or find_gfl_window()
-    
-    if win:
-        # win.left is Absolute (Monitor)
-        # x_start_offset is Relative (Game Window)
-        
-        # 1. Calculate the Absolute X (where the click/capture actually starts on your monitor)
+
+    if win is not None:
+        # win.left / win.top are compositor-global (absolute) coordinates,
+        # which is exactly the coordinate space grim's -g flag uses.
+        # x_start_offset remains game-window-relative.
         abs_x = win.left + (x_start_offset or 0)
-        
-        # 2. Calculate the width remaining from that point to the end of the window
         abs_width = (win.left + win.width) - abs_x
-        
+
         # Sanity check: Ensure we aren't starting outside the window
         if abs_width <= 0:
             print(f"Warning: x-start offset {x_start_offset} is larger than window width. Using full window.")
-            region = (win.left, win.top, win.width, win.height)
+            geometry = f"{win.left},{win.top} {win.width}x{win.height}"
         else:
-            region = (abs_x, win.top, abs_width, win.height)
-            
-        print(f"Capturing Region: Left={region[0]}, Top={region[1]}, Width={region[2]}, Height={region[3]}")
-        img = pyautogui.screenshot(region=region)
+            geometry = f"{abs_x},{win.top} {abs_width}x{win.height}"
+
+        print(f"Capturing Region (grim -g): {geometry}")
+        img = _grab_with_grim(geometry=geometry)
     else:
         # Fallback for full screen
-        img = pyautogui.screenshot()
-        if x_start_offset is not None:
+        img = _grab_with_grim()
+        if x_start_offset is not None and img.width > x_start_offset:
             img = img.crop((x_start_offset, 0, img.width, img.height))
 
     # Standard PIL crop (Relative to the captured image)
     if crop_box:
         img = img.crop(crop_box)
-        
+
     if save_path:
         img.save(save_path)
-        
-    return img
 
+    return img
 
 def ocr_with_tesseract(img_arr):
     # Allow uppercase, lowercase, numbers, and the slash for your artifact count
@@ -146,6 +192,9 @@ def main():
         #print(f"Processed image saved to debug_processed.png")
     else:
         proc = img
+
+    proc.save("debug_final.png")
+    print(f"Image saved to debug_final.png")
 
     # Get text from Tesseract
     text = ocr_with_tesseract(proc)

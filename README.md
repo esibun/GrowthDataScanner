@@ -6,6 +6,19 @@ The app scans relics from the game window using OpenCV + Tesseract OCR and expor
 
 [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/N4N51V6NN9)
 
+## Hyprland modifications
+
+This is a heavily modified version of GrowthDataScanner that works on Hyprland under Linux.  It expects the following to be installed:
+
+- Python 3
+- Grim (for screenshots)
+- Tesseract (for OCR, this is *not* prepackaged unlike the parent package)
+- Tk
+- python3 numpy (system library since pip install fails)
+- python3 tkinter (system library)
+
+Honestly the approach is quite hacky; there are many calls to subprocess, but it works.  If I were doing this manually I'd probably take a very different approach, but I just wanted something that works without having to switch desktop compositors just to get pyautogui & friends working.
+
 ## Important
 
 - Supported game window resolutions are currently limited to `1080p`, `1440p`, and `2160p`.
