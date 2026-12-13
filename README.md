@@ -19,6 +19,8 @@ This is a heavily modified version of GrowthDataScanner that works on Hyprland u
 
 Honestly the approach is quite hacky; there are many calls to subprocess, but it works.  If I were doing this manually I'd probably take a very different approach, but I just wanted something that works without having to switch desktop compositors just to get pyautogui & friends working.
 
+Global shortcut registration is intentionally left broken; technically it could work via the config file in Hyprland, this is really clunky and thus I just intentionally don't register them.  If you need to stop the scan, just kill the python process via SSH.
+
 ## Important
 
 - Supported game window resolutions are currently limited to `1080p`, `1440p`, and `2160p`.
