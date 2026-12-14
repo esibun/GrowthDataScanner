@@ -25,6 +25,8 @@ YDOTOOL_SOCKET_FALLBACK = "/run/ydotoold/socket"
 
 BUTTON_CODES = {"left": "0xC0", "right": "0xC1", "middle": "0xC2"}
 
+DRAG_STEP_INTERVAL = 0.02  # ~one step per frame at 60fps; raise to reduce process calls
+
 
 def _hyprctl(*args):
     """Run hyprctl and parse its JSON output."""
@@ -286,22 +288,60 @@ def build_rows_from_centers(centers, expected_per_row=9, max_rows=7, y_gap_thres
 
     return final_rows
 
+
+def _move_to(x, y):
+    """Move the pointer to absolute (x, y) via Hyprland-verified relative delta."""
+    try:
+        cur_x, cur_y = _cursor_pos()
+    except Exception:
+        cur_x = cur_y = None
+    if cur_x is None:
+        # Fallback: corner-slam absolute mode (requires 1:1 acceleration).
+        _ydotool("mousemove", "--absolute", "-x", str(int(x)), "-y", str(int(y)))
+    else:
+        dx, dy = int(x) - cur_x, int(y) - cur_y
+        if dx or dy:
+            _ydotool("mousemove", "-x", str(dx), "-y", str(dy))
+
+
 def drag_point_to_point(window, size, from_pt, to_pt, duration=1.5, hold_after=0.35):
-    """Perform a single smooth drag using pyautogui: hold the button for the entire move and
-    keep it held for a short 'brake' at the end before releasing."""
+    """Perform a single smooth drag using ydotool: hold the button for the entire
+    move and keep it held for a short 'brake' at the end before releasing.
+
+    ydotool has no 'move over duration' command, so the path is interpolated
+    into small relative steps (~one per 60fps frame) between button-down and
+    button-up. Requires the per-device sensitivity=0 fix for the ydotool
+    virtual device, otherwise deltas get scaled and the path drifts.
+    """
     abs_from_x = window.left + int(from_pt[0])
     abs_from_y = window.top + int(from_pt[1])
     abs_to_x = window.left + int(to_pt[0])
     abs_to_y = window.top + int(to_pt[1])
     offset = {"720": 15, "1080": 25, "1440": 33, "2160": 50}
+    dest_y = abs_to_y - offset[size]
+
+
     # Move to start, press and hold, perform timed move, pause, then release
-    pyautogui.moveTo(abs_from_x, abs_from_y)
+    _move_to(abs_from_x, abs_from_y)
     time.sleep(0.01)
-    pyautogui.mouseDown()
+    _ydotool("click", "0x40")  # left button down
     time.sleep(0.01)
-    pyautogui.moveTo(abs_to_x, abs_to_y-offset[size], duration=duration)
+
+    steps = max(1, round(duration / DRAG_STEP_INTERVAL))
+    last_x, last_y = abs_from_x, abs_from_y
+    for i in range(1, steps + 1):
+        t = i / steps
+        tx = round(abs_from_x + (abs_to_x - abs_from_x) * t)
+        ty = round(abs_from_y + (dest_y - abs_from_y) * t)
+        dx, dy = tx - last_x, ty - last_y
+        if dx or dy:
+            _ydotool("mousemove", "-x", str(dx), "-y", str(dy))
+        last_x, last_y = tx, ty
+        if i < steps:
+            time.sleep(DRAG_STEP_INTERVAL)
+
     time.sleep(hold_after)
-    pyautogui.mouseUp()
+    _ydotool("click", "0x80")  # left button up
     time.sleep(0.01)
 
 def find_gfl_window():
